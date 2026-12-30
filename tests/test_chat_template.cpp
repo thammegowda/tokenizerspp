@@ -1505,6 +1505,25 @@ TEST(JinjaFilterTest, DictSortCaseSensitivity) {
     EXPECT_EQ(*result, "a;B;C;|B;C;a;");
 }
 
+TEST(JinjaFilterTest, UniqueAndSortSupportCaseSensitivityAttributesAndStableTies) {
+    ChatTemplate ct(
+        "{{ ['read','Read','read','write']|unique(case_sensitive=true)|sort(case_sensitive=true)|join(',') }}|"
+        "{{ ['B','a','b','A']|unique|sort|join(',') }}|"
+        "{% for row in rows|unique(attribute='meta.name') %}{{ row.meta.name }}{% endfor %}|"
+        "{% for row in rows|sort(attribute='meta.name',case_sensitive=true) %}{{ row.meta.name }}{% endfor %}|"
+        "{{ [3,1,2]|sort(reverse=true)|join(',') }}|"
+        "{{ 'aAa'|unique|join('') }}|"
+        "{{ ['B','b','A']|sort|join(',') }}");
+    const json rows = json::array({{{"meta", {{"name", "z"}}}}, {{"meta", {{"name", "a"}}}},
+                                   {{"meta", {{"name", "z"}}}}});
+    auto result = ct.apply({}, false, json{{"rows", rows}});
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(*result, "Read,read,write|a,B|za|azz|3,2,1|a|A,B,b");
+    EXPECT_FALSE(ChatTemplate("{{ [1,2]|unique(unknown=true) }}").apply({}));
+    EXPECT_FALSE(ChatTemplate("{{ [1,'x']|sort }}").apply({}));
+    EXPECT_FALSE(ChatTemplate("{{ [{'a':1}]|unique }}").apply({}));
+}
+
 TEST(JinjaFilterTest, ItemsFilter) {
     ChatTemplate ct(
         "{% set d = {'x': 1, 'y': 2} %}"

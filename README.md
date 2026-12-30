@@ -121,8 +121,9 @@ auto encoding = tokenizer->encode_chat_json(messages, true, "default", options);
   assistant-token masks.
 
 The engine supports generation/do blocks, list concatenation and append/extend,
-ordered dictionary iteration, `dictsort` keywords, and Hugging Face `tojson`
-options (`sort_keys`, `separators`, `ensure_ascii`, integer `indent`). The default
+ordered dictionary iteration, `dictsort` keywords, and `unique`/`sort` with
+case sensitivity and attribute selection. Hugging Face `tojson` options include
+`sort_keys`, `separators`, `ensure_ascii`, and integer `indent`. The default
 JSON output now preserves insertion order and uses spaces after commas/colons;
 request compact separators explicitly when required. Unsupported filters and
 calls return errors rather than silently passing through.

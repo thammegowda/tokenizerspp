@@ -7,10 +7,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+
+#include <uni_algo/case.h>
+#include <uni_algo/ranges_conv.h>
 
 namespace tokenizers::jinja {
 
@@ -991,6 +995,8 @@ std::string json_to_string(const json& val) {
 
 using KwargsVec = std::vector<std::pair<std::string, json>>;
 
+static bool json_equal(const json& lhs, const json& rhs);
+
 // ──────────────────────────────────────────────────────
 // Builtin global functions
 // ──────────────────────────────────────────────────────
@@ -1255,6 +1261,136 @@ json reverse(const json& value, const std::vector<json>& /*args*/) {
     return value;
 }
 
+struct SequenceOptions {
+    bool case_sensitive = false, reverse = false;
+    json attribute = nullptr;
+};
+
+auto sequence_options(const std::string& name, const std::vector<json>& args, const KwargsVec& kwargs)
+    -> SequenceOptions {
+    const bool sort = name == "sort";
+    if (args.size() > (sort ? 3U : 2U))
+        throw std::runtime_error(name + " received too many arguments");
+    SequenceOptions options;
+    if (sort) {
+        if (!args.empty()) options.reverse = is_truthy(args[0]);
+        if (args.size() > 1) options.case_sensitive = is_truthy(args[1]);
+        if (args.size() > 2) options.attribute = args[2];
+    } else {
+        if (!args.empty()) options.case_sensitive = is_truthy(args[0]);
+        if (args.size() > 1) options.attribute = args[1];
+    }
+    for (const auto& [key, value] : kwargs) {
+        if (key == "case_sensitive") options.case_sensitive = is_truthy(value);
+        else if (sort && key == "reverse") options.reverse = is_truthy(value);
+        else if (key == "attribute") options.attribute = value;
+        else throw std::runtime_error("Unknown " + name + " argument: " + key);
+    }
+    return options;
+}
+
+auto sequence_items(const json& value) -> json {
+    if (value.is_array()) return value;
+    if (value.is_object()) {
+        json items = json::array();
+        for (const auto& [key, unused] : value.items()) items.push_back(key);
+        return items;
+    }
+    if (value.is_string() && !is_undefined(value)) {
+        const auto text = value.get<std::string>();
+        auto characters = una::views::utf8(text);
+        json items = json::array();
+        for (auto it = characters.begin(); it != characters.end(); ++it)
+            items.push_back(std::string(it.begin(), it.end()));
+        return items;
+    }
+    if (is_undefined(value) || value.is_null()) return json::array();
+    throw std::runtime_error("sequence filter requires an iterable");
+}
+
+auto sequence_attribute(const json& value, const json& attribute) -> json {
+    if (attribute.is_null()) return value;
+    if (attribute.is_number_integer()) {
+        if (!value.is_array()) return UNDEFINED;
+        auto index = attribute.get<int64_t>();
+        if (index < 0) index += static_cast<int64_t>(value.size());
+        return index >= 0 && index < static_cast<int64_t>(value.size()) ? value[index] : UNDEFINED;
+    }
+    if (!attribute.is_string()) throw std::runtime_error("sequence attribute must be a string or integer");
+    auto current = value;
+    const auto path = attribute.get<std::string>();
+    size_t start = 0;
+    do {
+        const auto dot = path.find('.', start);
+        const auto part = path.substr(start, dot == std::string::npos ? dot : dot - start);
+        if (current.is_object() && current.contains(part)) current = current[part];
+        else if (current.is_array()) {
+            size_t index = 0;
+            const auto parsed = std::from_chars(part.data(), part.data() + part.size(), index);
+            if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() || index >= current.size())
+                return UNDEFINED;
+            current = current[index];
+        } else return UNDEFINED;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    } while (true);
+    return current;
+}
+
+auto sequence_key(const json& value, bool case_sensitive) -> json {
+    if (is_undefined(value)) throw std::runtime_error("sequence attribute is undefined");
+    if (value.is_string() && !case_sensitive)
+        return una::cases::to_lowercase_utf8(value.get<std::string>());
+    return value;
+}
+
+json unique(const json& value, const std::vector<json>& args, const KwargsVec& kwargs) {
+    const auto options = sequence_options("unique", args, kwargs);
+    const auto items = sequence_items(value);
+    json result = json::array();
+    std::vector<json> seen;
+    for (const auto& item : items) {
+        auto key = sequence_key(sequence_attribute(item, options.attribute), options.case_sensitive);
+        if (key.is_object() || key.is_array()) throw std::runtime_error("unique requires hashable values");
+        if (std::ranges::any_of(seen, [&](const auto& previous) { return json_equal(previous, key); })) continue;
+        seen.push_back(std::move(key));
+        result.push_back(item);
+    }
+    return result;
+}
+
+auto sequence_less(const json& left, const json& right) -> bool {
+    if (left.is_number() && right.is_number()) return left.get<double>() < right.get<double>();
+    if (left.is_string() && right.is_string()) return left.get<std::string>() < right.get<std::string>();
+    if (left.is_boolean() && right.is_boolean()) return !left.get<bool>() && right.get<bool>();
+    if (left.is_null() && right.is_null()) return false;
+    if (left.is_array() && right.is_array()) {
+        for (size_t index = 0; index < std::min(left.size(), right.size()); ++index) {
+            if (json_equal(left[index], right[index])) continue;
+            return sequence_less(left[index], right[index]);
+        }
+        return left.size() < right.size();
+    }
+    throw std::runtime_error("sort cannot compare values of different or unsupported types");
+}
+
+json sort(const json& value, const std::vector<json>& args, const KwargsVec& kwargs) {
+    const auto options = sequence_options("sort", args, kwargs);
+    auto items = sequence_items(value);
+    std::vector<json> keys;
+    keys.reserve(items.size());
+    for (const auto& item : items)
+        keys.push_back(sequence_key(sequence_attribute(item, options.attribute), options.case_sensitive));
+    std::vector<size_t> order(items.size());
+    for (size_t index = 0; index < order.size(); ++index) order[index] = index;
+    std::stable_sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+        return options.reverse ? sequence_less(keys[right], keys[left]) : sequence_less(keys[left], keys[right]);
+    });
+    json result = json::array();
+    for (const auto index : order) result.push_back(items[index]);
+    return result;
+}
+
 json dictsort(const json& value, const std::vector<json>& args, const KwargsVec& kwargs = {}) {
     // Sort a mapping by key, returning a list of [key, value] pairs.
     // Like Jinja, keys compare case-insensitively unless the first argument
@@ -1496,6 +1632,8 @@ static json apply_filter(FilterId filter, const std::string& name, const json& v
                          const std::vector<json>& args, const KwargsVec& kwargs) {
     if (filter == FilterId::ToJson) return filters::tojson(value, args, kwargs);
     if (filter == FilterId::DictSort) return filters::dictsort(value, args, kwargs);
+    if (filter == FilterId::Unique) return filters::unique(value, args, kwargs);
+    if (filter == FilterId::Sort) return filters::sort(value, args, kwargs);
     if (auto it = SIMPLE_FILTERS.find(filter); it != SIMPLE_FILTERS.end())
         return it->second(value, args);
     throw std::runtime_error("Unsupported template filter: " + name);
