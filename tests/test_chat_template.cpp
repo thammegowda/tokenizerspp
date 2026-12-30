@@ -1102,6 +1102,20 @@ TEST(ChatTemplateTest, IsNotIterableOnNull) {
     EXPECT_EQ(*result, "not_iter");
 }
 
+TEST(ChatTemplateTest, SameAsUsesStrictSingletonIdentityAndSupportsNegation) {
+    ChatTemplate ct(
+        "{% if flag is sameas false %}false{% endif %}|"
+        "{% if flag is not sameas true %}not-true{% endif %}|"
+        "{% if 0 is not sameas false %}not-zero{% endif %}|"
+        "{% if missing is not sameas none %}not-none{% endif %}|"
+        "{% if none is sameas(none) %}none{% endif %}|"
+        "{% if value is sameas value %}same{% endif %}|"
+        "{% if value is equalto 3 %}equal{% endif %}");
+    auto result = ct.apply({}, false, json{{"flag", false}, {"value", 3}});
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(*result, "false|not-true|not-zero|not-none|none|same|equal");
+}
+
 // ============================================================================
 // JSON apply() overload
 // ============================================================================

@@ -112,6 +112,10 @@ auto encoding = tokenizer->encode_chat_json(messages, true, "default", options);
   argument objects, not JSON strings. Other templates may accept strings.
 - Runtime options such as `tools`, `enable_thinking`, and `reasoning_effort`
   pass through to the model's template; the library doesn't force defaults.
+- `encode_multimodal(rendered, spec, counts)` expands special-token placeholders
+  into token IDs and exact soft-token spans. It does not decode media; callers
+  supply model-specific marker strings and per-image counts. Existing template
+  prefix/suffix tokens are not duplicated.
 - This is prompt formatting/tokenization, not a tool executor or a parser for
   generated tool calls. Generation blocks render their body but do not produce
   assistant-token masks.

@@ -69,7 +69,7 @@ enum class TestOp {
     String, Number, Integer, Float,
     Mapping, Iterable, Sequence, Callable,
     Even, Odd,
-    Eq, Ne,
+    Eq, Ne, SameAs,
 };
 
 // Filter identifiers — used in pipe expressions (e.g., "| trim")
@@ -128,7 +128,7 @@ struct FilterExpr   {
     std::vector<ExprPtr> args;
     std::vector<std::pair<std::string, ExprPtr>> kwargs;
 };
-struct TestExpr     { ExprPtr value; TestOp test; bool negated; };
+struct TestExpr     { ExprPtr value; TestOp test; bool negated; ExprPtr argument = nullptr; };
 struct CondExpr     { ExprPtr true_val, condition, false_val; };
 struct ListExpr     { std::vector<ExprPtr> items; };
 struct DictExpr     { std::vector<std::pair<ExprPtr, ExprPtr>> items; };

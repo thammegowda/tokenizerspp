@@ -39,6 +39,7 @@ TestOp string_to_test_op(const std::string& s) {
         {"eq",        TestOp::Eq},
         {"ne",        TestOp::Ne},
         {"equalto",   TestOp::Eq},
+        {"sameas",    TestOp::SameAs},
     };
     auto it = map.find(s);
     if (it != map.end()) return it->second;
@@ -487,7 +488,17 @@ struct ExprParser {
                 bool negated = false;
                 if (match(TokenKind::KW_Not)) negated = true;
                 auto test_name = parse_test_name();
-                left = make_expr(TestExpr{std::move(left), string_to_test_op(test_name), negated});
+                const auto test = string_to_test_op(test_name);
+                ExprPtr argument;
+                if (test == TestOp::SameAs || test == TestOp::Eq || test == TestOp::Ne) {
+                    if (match(TokenKind::LParen)) {
+                        argument = parse_expression();
+                        if (!match(TokenKind::RParen)) throw std::runtime_error("Expected ')' after test argument");
+                    } else {
+                        argument = parse_concat();
+                    }
+                }
+                left = make_expr(TestExpr{std::move(left), test, negated, std::move(argument)});
             }
             else break;
         }
@@ -1867,6 +1878,26 @@ struct Evaluator {
 
     json eval_test(const TestExpr& e) {
         auto val = eval(*e.value);
+        if (e.test == TestOp::SameAs || e.test == TestOp::Eq || e.test == TestOp::Ne) {
+            if (!e.argument) throw std::runtime_error("Jinja comparison test requires an argument");
+            const auto other = eval(*e.argument);
+            bool same = false;
+            if (e.test == TestOp::SameAs) {
+                if (val.is_boolean() || val.is_null() || is_undefined(val) || other.is_boolean() ||
+                    other.is_null() || is_undefined(other)) {
+                    same = val.type() == other.type() && val == other;
+                } else {
+                    const auto* left = mutable_value(*e.value);
+                    const auto* right = mutable_value(*e.argument);
+                    same = (left && left == right) || (val.is_primitive() && other.is_primitive() &&
+                                                        val.type() == other.type() && val == other);
+                }
+            } else {
+                same = json_equal(val, other);
+                if (e.test == TestOp::Ne) same = !same;
+            }
+            return json(e.negated ? !same : same);
+        }
         auto it = BUILTIN_TESTS.find(e.test);
         bool result = (it != BUILTIN_TESTS.end()) ? it->second(val) : false;
         return json(e.negated ? !result : result);

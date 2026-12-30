@@ -4,6 +4,8 @@
 #include "tokenizers/tokenizer_config.h"
 #include "core/added_vocabulary_impl.h"
 
+#include <algorithm>
+
 namespace tokenizers {
 
 Tokenizer::Tokenizer() = default;
@@ -384,6 +386,53 @@ Result<Encoding> Tokenizer::encode_chat_json(
     auto formatted = apply_chat_template_json(messages_json, add_generation_prompt, template_name, template_args);
     if (!formatted) return std::unexpected(formatted.error());
     return encode(*formatted, false);
+}
+
+Result<MultimodalEncoding> Tokenizer::encode_multimodal(
+    std::string_view rendered, const MultimodalTokenSpec& spec, std::span<const size_t> counts) const {
+    auto base = encode(rendered, false);
+    if (!base) return std::unexpected(base.error());
+    if (counts.empty()) return MultimodalEncoding{base->get_ids(), {}};
+    if (spec.placeholder.empty()) return make_error("Multimodal placeholder must not be empty");
+    const auto marker = token_to_id(spec.placeholder);
+    if (!marker) return make_error("Tokenizer lacks multimodal placeholder: " + spec.placeholder);
+    const auto tokens = [&](const std::string& text) -> Result<std::vector<TokenId>> {
+        if (text.empty()) return std::vector<TokenId>{};
+        auto encoded = encode(text, false);
+        if (!encoded) return std::unexpected(encoded.error());
+        return encoded->get_ids();
+    };
+    auto prefix = tokens(spec.prefix), suffix = tokens(spec.suffix);
+    if (!prefix) return std::unexpected(prefix.error());
+    if (!suffix) return std::unexpected(suffix.error());
+    if (std::ranges::contains(*prefix, *marker) || std::ranges::contains(*suffix, *marker))
+        return make_error("Multimodal wrappers must not contain the placeholder token");
+    if (std::ranges::any_of(counts, [](size_t count) { return !count; }))
+        return make_error("Multimodal placeholder counts must be positive");
+    const auto& ids = base->get_ids();
+    std::vector<size_t> positions;
+    for (size_t index = 0; index < ids.size(); ++index)
+        if (ids[index] == *marker) positions.push_back(index);
+    if (positions.size() != counts.size()) return make_error("Multimodal placeholder count mismatch");
+
+    MultimodalEncoding result;
+    size_t copied = 0;
+    for (size_t index = 0; index < positions.size(); ++index) {
+        const auto position = positions[index];
+        result.ids.insert(result.ids.end(), ids.begin() + copied, ids.begin() + position);
+        const auto prefix_present = !prefix->empty() && position >= prefix->size() &&
+            std::equal(prefix->begin(), prefix->end(), ids.begin() + position - prefix->size());
+        if (!prefix_present) result.ids.insert(result.ids.end(), prefix->begin(), prefix->end());
+        const auto start = result.ids.size();
+        result.ids.insert(result.ids.end(), counts[index], *marker);
+        result.spans.push_back({start, counts[index]});
+        const auto suffix_present = !suffix->empty() && ids.size() - position - 1 >= suffix->size() &&
+            std::equal(suffix->begin(), suffix->end(), ids.begin() + position + 1);
+        if (!suffix_present) result.ids.insert(result.ids.end(), suffix->begin(), suffix->end());
+        copied = position + 1;
+    }
+    result.ids.insert(result.ids.end(), ids.begin() + copied, ids.end());
+    return result;
 }
 
 } // namespace tokenizers
