@@ -112,13 +112,21 @@ auto encoding = tokenizer->encode_chat_json(messages, true, "default", options);
   argument objects, not JSON strings. Other templates may accept strings.
 - Runtime options such as `tools`, `enable_thinking`, and `reasoning_effort`
   pass through to the model's template; the library doesn't force defaults.
+- `encode_multimodal(rendered, spec, counts)` expands special-token placeholders
+  into token IDs and exact soft-token spans. It does not decode media; callers
+  supply model-specific marker strings and one count per placeholder in the text.
+  Existing template prefix/suffix tokens are not duplicated. Truncation applies
+  after expansion and fails rather than lose part of an image; padding is not applied.
 - This is prompt formatting/tokenization, not a tool executor or a parser for
   generated tool calls. Generation blocks render their body but do not produce
   assistant-token masks.
 
 The engine supports generation/do blocks, list concatenation and append/extend,
-ordered dictionary iteration, `dictsort` keywords, and Hugging Face `tojson`
-options (`sort_keys`, `separators`, `ensure_ascii`, integer `indent`). The default
+ordered dictionary iteration, `dictsort` keywords, and `unique`/`sort` with
+case sensitivity and attribute selection. `is sameas` answers for `true`, `false`,
+`none`, a variable compared with itself, and values that differ; it returns an error
+for other equal values, because assignment copies them. Hugging Face `tojson` options include
+`sort_keys`, `separators`, `ensure_ascii`, and integer `indent`. The default
 JSON output now preserves insertion order and uses spaces after commas/colons;
 request compact separators explicitly when required. Unsupported filters and
 calls return errors rather than silently passing through.

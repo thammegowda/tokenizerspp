@@ -1,3 +1,4 @@
+#include <cmath>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -1102,6 +1103,39 @@ TEST(ChatTemplateTest, IsNotIterableOnNull) {
     EXPECT_EQ(*result, "not_iter");
 }
 
+TEST(ChatTemplateTest, SameAsUsesStrictSingletonIdentityAndSupportsNegation) {
+    ChatTemplate ct(
+        "{% if flag is sameas false %}false{% endif %}|"
+        "{% if flag is not sameas true %}not-true{% endif %}|"
+        "{% if 0 is not sameas false %}not-zero{% endif %}|"
+        "{% if missing is not sameas none %}not-none{% endif %}|"
+        "{% if none is sameas(none) %}none{% endif %}|"
+        "{% if value is sameas value %}same{% endif %}|"
+        "{% if value is equalto 3 %}equal{% endif %}");
+    auto result = ct.apply({}, false, json{{"flag", false}, {"value", 3}});
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(*result, "false|not-true|not-zero|not-none|none|same|equal");
+}
+
+// Expected values are what Jinja2 3.1.6 renders.
+TEST(ChatTemplateTest, SameAsAnswersOnlyWhenIdentityIsKnown) {
+    const json context{{"list", {1}}, {"half", 1.5}, {"other_half", 1.5}, {"nested", {{"x", {1}}}}};
+    const auto render = [&](const std::string& text) {
+        auto result = ChatTemplate(text).apply({}, false, context);
+        return result ? *result : "error: " + result.error().message();
+    };
+    EXPECT_EQ(render("{{ half is sameas half }}|{{ nested.x is sameas nested['x'] }}"), "True|True");
+    EXPECT_EQ(render("{{ [] is sameas [] }}|{{ list is sameas [1] }}|{{ list is sameas true }}"), "False|False|False");
+    EXPECT_EQ(render("{{ 1 is sameas 1.0 }}|{{ 1 is sameas true }}|{{ missing is sameas missing }}"),
+              "False|False|False");
+    EXPECT_EQ(render("{% set a=[0,1] %}{% set seen=[] %}{{ a[seen.append(1) or 0] is sameas a[0] }}{{ seen|length }}"),
+              "True1")
+        << "operands are evaluated once";
+    // Jinja answers True for the alias and False for the equal floats; both look alike once values are copied.
+    EXPECT_TRUE(render("{% set b=list %}{{ b is sameas list }}").starts_with("error: ")) << "alias";
+    EXPECT_TRUE(render("{{ half is sameas other_half }}").starts_with("error: ")) << "equal floats";
+}
+
 // ============================================================================
 // JSON apply() overload
 // ============================================================================
@@ -1489,6 +1523,42 @@ TEST(JinjaFilterTest, DictSortCaseSensitivity) {
     auto result = ct.apply({}, false);
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_EQ(*result, "a;B;C;|B;C;a;");
+}
+
+TEST(JinjaFilterTest, UniqueAndSortSupportCaseSensitivityAttributesAndStableTies) {
+    ChatTemplate ct(
+        "{{ ['read','Read','read','write']|unique(case_sensitive=true)|sort(case_sensitive=true)|join(',') }}|"
+        "{{ ['B','a','b','A']|unique|sort|join(',') }}|"
+        "{% for row in rows|unique(attribute='meta.name') %}{{ row.meta.name }}{% endfor %}|"
+        "{% for row in rows|sort(attribute='meta.name',case_sensitive=true) %}{{ row.meta.name }}{% endfor %}|"
+        "{{ [3,1,2]|sort(reverse=true)|join(',') }}|"
+        "{{ 'aAa'|unique|join('') }}|"
+        "{{ ['B','b','A']|sort|join(',') }}");
+    const json rows = json::array({{{"meta", {{"name", "z"}}}}, {{"meta", {{"name", "a"}}}},
+                                   {{"meta", {{"name", "z"}}}}});
+    auto result = ct.apply({}, false, json{{"rows", rows}});
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(*result, "Read,read,write|a,B|za|azz|3,2,1|a|A,B,b");
+    EXPECT_FALSE(ChatTemplate("{{ [1,2]|unique(unknown=true) }}").apply({}));
+    EXPECT_FALSE(ChatTemplate("{{ [1,'x']|sort }}").apply({}));
+    EXPECT_FALSE(ChatTemplate("{{ [{'a':1}]|unique }}").apply({}));
+}
+
+TEST(JinjaFilterTest, NumbersCompareExactly) {
+    const json context{{"wide", {18446744073709551615U, 1, -1, 0.5, -0.5, 1e300, -1e300}},
+                       {"near", {9007199254740994, 9007199254740993, 9007199254740992.0}},
+                       {"nan", {std::nan(""), 2, 1.5, std::nan(""), 1}}};
+    auto result = ChatTemplate("{{ [9007199254740993,9007199254740992]|sort|join(',') }}|"
+                               "{{ near[1] == near[2] }}|{{ near|unique|length }}|{{ 1 == 1.0 }}")
+                      .apply({}, false, context);
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(result->starts_with("9007199254740992,9007199254740993|")) << *result;
+    EXPECT_TRUE(result->ends_with("|False|3|True")) << *result;
+    const auto order = [&](const std::string& text) { return *ChatTemplate(text).apply({}, false, context); };
+    EXPECT_EQ(order("{% set s = wide|sort %}{{ s[1] == -1 and s[2] == -0.5 and s[3] == 0.5 and s[4] == 1 }}"), "True");
+    EXPECT_EQ(order("{% set s = wide|sort %}{{ s[5] == wide[0] and s[6] == wide[5] }}"), "True");
+    EXPECT_EQ(order("{% set s = near|sort %}{{ s[0] == near[2] and s[1] == near[1] and s[2] == near[0] }}"), "True");
+    EXPECT_EQ(order("{% set s = nan|sort %}{{ s[0] == 1 and s[1] == 1.5 and s[2] == 2 }}"), "True") << "NaN goes last";
 }
 
 TEST(JinjaFilterTest, ItemsFilter) {

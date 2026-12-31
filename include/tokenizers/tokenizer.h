@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,6 +52,20 @@ struct TruncationParams {
     size_t stride = 0;
     TruncationStrategy strategy = TruncationStrategy::LongestFirst;
     TruncationDirection direction = TruncationDirection::Right;
+};
+
+/// Model-provided special-token layout for a repeated multimodal placeholder.
+struct MultimodalTokenSpec {
+    std::string placeholder, prefix, suffix;
+};
+
+struct MultimodalSpan {
+    size_t position = 0, length = 0;
+};
+
+struct MultimodalEncoding {
+    std::vector<TokenId> ids;
+    std::vector<MultimodalSpan> spans;
 };
 
 /// The main Tokenizer class.
@@ -152,6 +167,12 @@ public:
         bool add_generation_prompt = true,
         const std::string& template_name = "default",
         const nlohmann::ordered_json& template_args = nlohmann::ordered_json::object()) const;
+    /// Expands special-token placeholders in rendered chat text, returning token IDs and the exact soft-token spans.
+    /// Existing prefix/suffix tokens in the template are not duplicated. No media is decoded here.
+    /// Fails unless `counts` has one entry per placeholder in the text, including none at all. Truncation settings
+    /// apply to the expanded IDs and fail rather than cut into or drop an image; padding settings are not applied.
+    [[nodiscard]] Result<MultimodalEncoding> encode_multimodal(
+        std::string_view rendered, const MultimodalTokenSpec& spec, std::span<const size_t> counts) const;
 
 private:
     ModelPtr model_;
@@ -171,6 +192,8 @@ private:
 
     // Internal encode helpers
     Result<Encoding> encode_single(std::string_view input, bool add_special_tokens) const;
+    /// `encode` before truncation and padding.
+    Result<Encoding> encode_full(std::string_view input, bool add_special_tokens) const;
     Result<Encoding> encode_segment(const std::string& text) const;
 };
 

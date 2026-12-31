@@ -7,10 +7,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <compare>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
+
+#include <uni_algo/case.h>
+#include <uni_algo/ranges_conv.h>
 
 namespace tokenizers::jinja {
 
@@ -39,6 +46,7 @@ TestOp string_to_test_op(const std::string& s) {
         {"eq",        TestOp::Eq},
         {"ne",        TestOp::Ne},
         {"equalto",   TestOp::Eq},
+        {"sameas",    TestOp::SameAs},
     };
     auto it = map.find(s);
     if (it != map.end()) return it->second;
@@ -487,7 +495,17 @@ struct ExprParser {
                 bool negated = false;
                 if (match(TokenKind::KW_Not)) negated = true;
                 auto test_name = parse_test_name();
-                left = make_expr(TestExpr{std::move(left), string_to_test_op(test_name), negated});
+                const auto test = string_to_test_op(test_name);
+                ExprPtr argument;
+                if (test == TestOp::SameAs || test == TestOp::Eq || test == TestOp::Ne) {
+                    if (match(TokenKind::LParen)) {
+                        argument = parse_expression();
+                        if (!match(TokenKind::RParen)) throw std::runtime_error("Expected ')' after test argument");
+                    } else {
+                        argument = parse_concat();
+                    }
+                }
+                left = make_expr(TestExpr{std::move(left), test, negated, std::move(argument)});
             }
             else break;
         }
@@ -980,6 +998,41 @@ std::string json_to_string(const json& val) {
 
 using KwargsVec = std::vector<std::pair<std::string, json>>;
 
+static bool json_equal(const json& lhs, const json& rhs);
+
+/// Orders numbers by exact value, as Python does; rounding integers to double would merge neighbors above 2^53.
+/// NaN sorts after everything so that this stays a valid ordering for std::stable_sort.
+static std::weak_ordering compare_numbers(const json& lhs, const json& rhs) {
+    const auto compare_integers = [](const json& left, const json& right) -> std::weak_ordering {
+        const auto less = [](const json& a, const json& b) {
+            const auto with_b = [&](auto value) {
+                return b.is_number_unsigned() ? std::cmp_less(value, b.get<uint64_t>())
+                                              : std::cmp_less(value, b.get<int64_t>());
+            };
+            return a.is_number_unsigned() ? with_b(a.get<uint64_t>()) : with_b(a.get<int64_t>());
+        };
+        if (less(left, right)) return std::weak_ordering::less;
+        return less(right, left) ? std::weak_ordering::greater : std::weak_ordering::equivalent;
+    };
+    if (!lhs.is_number_float() && !rhs.is_number_float()) return compare_integers(lhs, rhs);
+    if (!lhs.is_number_float()) return 0 <=> compare_numbers(rhs, lhs);
+
+    const auto value = lhs.get<double>();
+    if (rhs.is_number_float()) {
+        const auto other = rhs.get<double>();
+        if (std::isnan(value) || std::isnan(other)) return std::isnan(value) <=> std::isnan(other);
+        return value < other ? std::weak_ordering::less
+               : value > other ? std::weak_ordering::greater : std::weak_ordering::equivalent;
+    }
+    if (std::isnan(value) || value >= 0x1p64) return std::weak_ordering::greater;
+    if (value < -0x1p63) return std::weak_ordering::less;
+    const auto whole = std::trunc(value);
+    const auto order = compare_integers(whole < 0 ? json(static_cast<int64_t>(whole))
+                                                  : json(static_cast<uint64_t>(whole)), rhs);
+    if (order != 0 || value == whole) return order;
+    return value < whole ? std::weak_ordering::less : std::weak_ordering::greater;
+}
+
 // ──────────────────────────────────────────────────────
 // Builtin global functions
 // ──────────────────────────────────────────────────────
@@ -1244,6 +1297,136 @@ json reverse(const json& value, const std::vector<json>& /*args*/) {
     return value;
 }
 
+struct SequenceOptions {
+    bool case_sensitive = false, reverse = false;
+    json attribute = nullptr;
+};
+
+auto sequence_options(const std::string& name, const std::vector<json>& args, const KwargsVec& kwargs)
+    -> SequenceOptions {
+    const bool sort = name == "sort";
+    if (args.size() > (sort ? 3U : 2U))
+        throw std::runtime_error(name + " received too many arguments");
+    SequenceOptions options;
+    if (sort) {
+        if (!args.empty()) options.reverse = is_truthy(args[0]);
+        if (args.size() > 1) options.case_sensitive = is_truthy(args[1]);
+        if (args.size() > 2) options.attribute = args[2];
+    } else {
+        if (!args.empty()) options.case_sensitive = is_truthy(args[0]);
+        if (args.size() > 1) options.attribute = args[1];
+    }
+    for (const auto& [key, value] : kwargs) {
+        if (key == "case_sensitive") options.case_sensitive = is_truthy(value);
+        else if (sort && key == "reverse") options.reverse = is_truthy(value);
+        else if (key == "attribute") options.attribute = value;
+        else throw std::runtime_error("Unknown " + name + " argument: " + key);
+    }
+    return options;
+}
+
+auto sequence_items(const json& value) -> json {
+    if (value.is_array()) return value;
+    if (value.is_object()) {
+        json items = json::array();
+        for (const auto& [key, unused] : value.items()) items.push_back(key);
+        return items;
+    }
+    if (value.is_string() && !is_undefined(value)) {
+        const auto text = value.get<std::string>();
+        auto characters = una::views::utf8(text);
+        json items = json::array();
+        for (auto it = characters.begin(); it != characters.end(); ++it)
+            items.push_back(std::string(it.begin(), it.end()));
+        return items;
+    }
+    if (is_undefined(value) || value.is_null()) return json::array();
+    throw std::runtime_error("sequence filter requires an iterable");
+}
+
+auto sequence_attribute(const json& value, const json& attribute) -> json {
+    if (attribute.is_null()) return value;
+    if (attribute.is_number_integer()) {
+        if (!value.is_array()) return UNDEFINED;
+        auto index = attribute.get<int64_t>();
+        if (index < 0) index += static_cast<int64_t>(value.size());
+        return index >= 0 && index < static_cast<int64_t>(value.size()) ? value[index] : UNDEFINED;
+    }
+    if (!attribute.is_string()) throw std::runtime_error("sequence attribute must be a string or integer");
+    auto current = value;
+    const auto path = attribute.get<std::string>();
+    size_t start = 0;
+    do {
+        const auto dot = path.find('.', start);
+        const auto part = path.substr(start, dot == std::string::npos ? dot : dot - start);
+        if (current.is_object() && current.contains(part)) current = current[part];
+        else if (current.is_array()) {
+            size_t index = 0;
+            const auto parsed = std::from_chars(part.data(), part.data() + part.size(), index);
+            if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() || index >= current.size())
+                return UNDEFINED;
+            current = current[index];
+        } else return UNDEFINED;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    } while (true);
+    return current;
+}
+
+auto sequence_key(const json& value, bool case_sensitive) -> json {
+    if (is_undefined(value)) throw std::runtime_error("sequence attribute is undefined");
+    if (value.is_string() && !case_sensitive)
+        return una::cases::to_lowercase_utf8(value.get<std::string>());
+    return value;
+}
+
+json unique(const json& value, const std::vector<json>& args, const KwargsVec& kwargs) {
+    const auto options = sequence_options("unique", args, kwargs);
+    const auto items = sequence_items(value);
+    json result = json::array();
+    std::vector<json> seen;
+    for (const auto& item : items) {
+        auto key = sequence_key(sequence_attribute(item, options.attribute), options.case_sensitive);
+        if (key.is_object() || key.is_array()) throw std::runtime_error("unique requires hashable values");
+        if (std::ranges::any_of(seen, [&](const auto& previous) { return json_equal(previous, key); })) continue;
+        seen.push_back(std::move(key));
+        result.push_back(item);
+    }
+    return result;
+}
+
+auto sequence_less(const json& left, const json& right) -> bool {
+    if (left.is_number() && right.is_number()) return compare_numbers(left, right) < 0;
+    if (left.is_string() && right.is_string()) return left.get<std::string>() < right.get<std::string>();
+    if (left.is_boolean() && right.is_boolean()) return !left.get<bool>() && right.get<bool>();
+    if (left.is_null() && right.is_null()) return false;
+    if (left.is_array() && right.is_array()) {
+        for (size_t index = 0; index < std::min(left.size(), right.size()); ++index) {
+            if (json_equal(left[index], right[index])) continue;
+            return sequence_less(left[index], right[index]);
+        }
+        return left.size() < right.size();
+    }
+    throw std::runtime_error("sort cannot compare values of different or unsupported types");
+}
+
+json sort(const json& value, const std::vector<json>& args, const KwargsVec& kwargs) {
+    const auto options = sequence_options("sort", args, kwargs);
+    auto items = sequence_items(value);
+    std::vector<json> keys;
+    keys.reserve(items.size());
+    for (const auto& item : items)
+        keys.push_back(sequence_key(sequence_attribute(item, options.attribute), options.case_sensitive));
+    std::vector<size_t> order(items.size());
+    for (size_t index = 0; index < order.size(); ++index) order[index] = index;
+    std::stable_sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+        return options.reverse ? sequence_less(keys[right], keys[left]) : sequence_less(keys[left], keys[right]);
+    });
+    json result = json::array();
+    for (const auto index : order) result.push_back(items[index]);
+    return result;
+}
+
 json dictsort(const json& value, const std::vector<json>& args, const KwargsVec& kwargs = {}) {
     // Sort a mapping by key, returning a list of [key, value] pairs.
     // Like Jinja, keys compare case-insensitively unless the first argument
@@ -1485,6 +1668,8 @@ static json apply_filter(FilterId filter, const std::string& name, const json& v
                          const std::vector<json>& args, const KwargsVec& kwargs) {
     if (filter == FilterId::ToJson) return filters::tojson(value, args, kwargs);
     if (filter == FilterId::DictSort) return filters::dictsort(value, args, kwargs);
+    if (filter == FilterId::Unique) return filters::unique(value, args, kwargs);
+    if (filter == FilterId::Sort) return filters::sort(value, args, kwargs);
     if (auto it = SIMPLE_FILTERS.find(filter); it != SIMPLE_FILTERS.end())
         return it->second(value, args);
     throw std::runtime_error("Unsupported template filter: " + name);
@@ -1504,6 +1689,10 @@ static bool json_equal(const json& lhs, const json& rhs) {
         for (size_t i = 0; i < lhs.size(); ++i)
             if (!json_equal(lhs[i], rhs[i])) return false;
         return true;
+    }
+    if (lhs.is_number() && rhs.is_number()) {
+        const auto is_nan = [](const json& value) { return value.is_number_float() && std::isnan(value.get<double>()); };
+        return !is_nan(lhs) && !is_nan(rhs) && compare_numbers(lhs, rhs) == 0;
     }
     return lhs == rhs;
 }
@@ -1580,26 +1769,79 @@ struct Evaluator {
         return UNDEFINED;
     }
 
-    json* mutable_value(const ExprNode& node) {
-        if (auto* ident = std::get_if<IdentExpr>(&node)) {
-            for (auto it = scope_stack.rbegin(); it != scope_stack.rend(); ++it)
-                if ((*it)->contains(ident->name)) return &(**it)[ident->name];
-        } else if (auto* attr = std::get_if<GetAttrExpr>(&node)) {
-            auto* obj = mutable_value(*attr->object);
-            if (obj && obj->is_object() && obj->contains(attr->attr)) return &(*obj)[attr->attr];
-        } else if (auto* item = std::get_if<GetItemExpr>(&node)) {
-            auto key = eval(*item->key);
-            auto* obj = mutable_value(*item->object);
-            if (obj && obj->is_object() && key.is_string() && obj->contains(key.get<std::string>()))
-                return &(*obj)[key.get<std::string>()];
-            if (obj && obj->is_array() && key.is_number_integer()) {
-                auto index = key.get<int64_t>();
-                if (index < 0) index += static_cast<int64_t>(obj->size());
-                if (index >= 0 && index < static_cast<int64_t>(obj->size()))
-                    return &(*obj)[static_cast<size_t>(index)];
-            }
+    json* variable(const std::string& name) {
+        for (auto it = scope_stack.rbegin(); it != scope_stack.rend(); ++it)
+            if ((*it)->contains(name)) return &(**it)[name];
+        return nullptr;
+    }
+
+    static json* element(json& container, const json& key) {
+        if (container.is_object() && key.is_string()) {
+            const auto found = container.find(key.get<std::string>());
+            return found == container.end() ? nullptr : &*found;
+        }
+        if (container.is_array() && key.is_number_integer()) {
+            auto index = key.get<int64_t>();
+            if (index < 0) index += static_cast<int64_t>(container.size());
+            if (index >= 0 && index < static_cast<int64_t>(container.size()))
+                return &container[static_cast<size_t>(index)];
         }
         return nullptr;
+    }
+
+    json* mutable_value(const ExprNode& node) {
+        if (auto* ident = std::get_if<IdentExpr>(&node)) return variable(ident->name);
+        if (auto* attr = std::get_if<GetAttrExpr>(&node)) {
+            auto* obj = mutable_value(*attr->object);
+            return obj && obj->is_object() ? element(*obj, attr->attr) : nullptr;
+        }
+        if (auto* item = std::get_if<GetItemExpr>(&node)) {
+            const auto key = eval(*item->key);
+            auto* obj = mutable_value(*item->object);
+            return obj ? element(*obj, key) : nullptr;
+        }
+        return nullptr;
+    }
+
+    /// A value and the variable storage that holds it, or null for a temporary.
+    struct Located {
+        json value;
+        json* storage = nullptr;
+    };
+
+    /// Evaluates `node` once, side effects included.
+    Located locate(const ExprNode& node) {
+        const auto* attr = std::get_if<GetAttrExpr>(&node);
+        const auto* item = std::get_if<GetItemExpr>(&node);
+        if (attr || item) {
+            // The key comes first: evaluating it can grow a list and move its elements.
+            const auto key = attr ? json(attr->attr) : eval(*item->key);
+            auto object = locate(attr ? *attr->object : *item->object);
+            auto* found = element(object.storage ? *object.storage : object.value, key);
+            if (!found) return {UNDEFINED};
+            return {*found, object.storage ? found : nullptr};
+        }
+        if (auto* ident = std::get_if<IdentExpr>(&node))
+            if (auto* storage = variable(ident->name)) return {*storage, storage};
+        return {eval(node)};
+    }
+
+    /// Object identity. Values are copied on assignment, so identity is only known for true, false and none, for one
+    /// variable compared with itself, and for values that differ. Anything else is an error rather than a guess.
+    bool same_object(const ExprNode& left_node, const ExprNode& right_node) {
+        const auto left = locate(left_node);
+        const auto right = locate(right_node);
+        const auto& a = left.value;
+        const auto& b = right.value;
+        if (is_undefined(a) || is_undefined(b)) return false;
+        const bool same_type = a.type() == b.type() || (a.is_number_integer() && b.is_number_integer());
+        if (!same_type || !json_equal(a, b)) return left.storage && left.storage == right.storage;
+        if (a.is_boolean() || a.is_null() || (left.storage && left.storage == right.storage)) return true;
+        const auto is_new = [](const ExprNode& node) {
+            return std::holds_alternative<ListExpr>(node) || std::holds_alternative<DictExpr>(node);
+        };
+        if (is_new(left_node) || is_new(right_node)) return false;
+        throw std::runtime_error("sameas cannot tell whether equal values are the same object; use == instead");
     }
 
     void set_var(const std::string& name, const json& value) {
@@ -1866,6 +2108,13 @@ struct Evaluator {
     // ---- Tests (is / is not) — dispatched from BUILTIN_TESTS map ----
 
     json eval_test(const TestExpr& e) {
+        if (e.test == TestOp::SameAs || e.test == TestOp::Eq || e.test == TestOp::Ne) {
+            if (!e.argument) throw std::runtime_error("Jinja comparison test requires an argument");
+            if (e.test == TestOp::SameAs) return json(same_object(*e.value, *e.argument) != e.negated);
+            const auto value = eval(*e.value);
+            const auto other = eval(*e.argument);
+            return json((json_equal(value, other) == (e.test == TestOp::Eq)) != e.negated);
+        }
         auto val = eval(*e.value);
         auto it = BUILTIN_TESTS.find(e.test);
         bool result = (it != BUILTIN_TESTS.end()) ? it->second(val) : false;

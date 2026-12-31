@@ -1180,6 +1180,82 @@ TEST(TokenizerChatTest, StructuredContentAndTemplateLiteralsAreNotRewritten) {
     EXPECT_EQ(*result, "hello|[::-1]|{% generation %}");
 }
 
+TEST(TokenizerChatTest, MultimodalEncodingReturnsExactSpansWithoutDuplicatingTemplateWrappers) {
+    auto tok = Tokenizer::from_string(R"({
+        "model":{"type":"WordPiece","unk_token":"[UNK]","vocab":{"[UNK]":0,"hello":1,"world":2}},
+        "added_tokens":[
+            {"id":3,"content":"<image>","special":true},
+            {"id":4,"content":"<start>","special":true},
+            {"id":5,"content":"<end>","special":true}
+        ]
+    })");
+    ASSERT_TRUE(tok) << tok.error().message();
+    const MultimodalTokenSpec spec{"<image>", "<start>", "<end>"};
+    const std::vector<size_t> counts{2, 3};
+    auto result = tok->encode_multimodal("hello<image>world<start><image><end>", spec, counts);
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(result->ids, (std::vector<TokenId>{1, 4, 3, 3, 5, 2, 4, 3, 3, 3, 5}));
+    ASSERT_EQ(result->spans.size(), 2U);
+    EXPECT_EQ(result->spans[0].position, 2U);
+    EXPECT_EQ(result->spans[0].length, 2U);
+    EXPECT_EQ(result->spans[1].position, 7U);
+    EXPECT_EQ(result->spans[1].length, 3U);
+    EXPECT_FALSE(tok->encode_multimodal("hello<image>", spec, counts));
+    EXPECT_FALSE(tok->encode_multimodal("hello<image><image>", spec, std::vector<size_t>{0, 1}));
+
+    EXPECT_FALSE(tok->encode_multimodal("hello<image>", spec, {})) << "a placeholder needs an image";
+    result = tok->encode_multimodal("hello world", spec, {});
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(result->ids, tok->encode("hello world", false)->get_ids());
+    EXPECT_TRUE(tok->encode_multimodal("hello", {}, {})) << "text needs no marker";
+}
+
+TEST(TokenizerChatTest, MultimodalLengthPoliciesApplyAfterExpansion) {
+    auto tok = Tokenizer::from_string(R"({
+        "model":{"type":"WordPiece","unk_token":"[UNK]","vocab":{"[UNK]":0,"hello":1,"world":2}},
+        "added_tokens":[
+            {"id":3,"content":"<image>","special":true},
+            {"id":4,"content":"<start>","special":true},
+            {"id":5,"content":"<end>","special":true}
+        ]
+    })");
+    ASSERT_TRUE(tok) << tok.error().message();
+    const MultimodalTokenSpec spec{"<image>", "<start>", "<end>"};
+    const std::vector<size_t> counts{3};
+    const auto encode = [&] { return tok->encode_multimodal("hello<start><image>world", spec, counts); };
+    const std::vector<TokenId> full{1, 4, 3, 3, 3, 5, 2};
+
+    PaddingParams padding;
+    padding.strategy = PaddingStrategy::Fixed;
+    padding.fixed_length = 16;
+    padding.pad_id = 0;
+    tok->with_padding(padding);
+    auto result = encode();
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(result->ids, full) << "padding must not reach the wrappers or the result";
+
+    TruncationParams truncation;
+    truncation.max_length = 6;
+    tok->with_truncation(truncation);
+    result = encode();
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(result->ids, (std::vector<TokenId>{1, 4, 3, 3, 3, 5}));
+    truncation.max_length = 5;
+    tok->with_truncation(truncation);
+    EXPECT_FALSE(encode()) << "would drop the image's closing token";
+
+    truncation.direction = TruncationDirection::Left;
+    truncation.max_length = 6;
+    tok->with_truncation(truncation);
+    result = encode();
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(result->ids, (std::vector<TokenId>{4, 3, 3, 3, 5, 2}));
+    EXPECT_EQ(result->spans[0].position, 1U);
+    truncation.max_length = 5;
+    tok->with_truncation(truncation);
+    EXPECT_FALSE(encode()) << "would drop the image's opening token";
+}
+
 class TokenizerChatDirectoryTest : public ::testing::Test {
 protected:
     std::filesystem::path directory;
