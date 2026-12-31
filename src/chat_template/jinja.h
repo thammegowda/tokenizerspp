@@ -128,7 +128,7 @@ struct FilterExpr   {
     std::vector<ExprPtr> args;
     std::vector<std::pair<std::string, ExprPtr>> kwargs;
 };
-struct TestExpr     { ExprPtr value; TestOp test; bool negated; ExprPtr argument = nullptr; };
+struct TestExpr     { ExprPtr value; TestOp test; bool negated; ExprPtr argument; };
 struct CondExpr     { ExprPtr true_val, condition, false_val; };
 struct ListExpr     { std::vector<ExprPtr> items; };
 struct DictExpr     { std::vector<std::pair<ExprPtr, ExprPtr>> items; };

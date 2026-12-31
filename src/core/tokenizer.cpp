@@ -153,7 +153,7 @@ Result<Encoding> Tokenizer::encode_segment(const std::string& text) const {
     return std::move(*encoding);
 }
 
-Result<Encoding> Tokenizer::encode(std::string_view input, bool add_special_tokens) const {
+Result<Encoding> Tokenizer::encode_full(std::string_view input, bool add_special_tokens) const {
     auto encoding = encode_single(input, add_special_tokens);
     if (!encoding) return std::unexpected(encoding.error());
 
@@ -163,6 +163,12 @@ Result<Encoding> Tokenizer::encode(std::string_view input, bool add_special_toke
         if (!result) return std::unexpected(result.error());
         encoding = std::move(*result);
     }
+    return encoding;
+}
+
+Result<Encoding> Tokenizer::encode(std::string_view input, bool add_special_tokens) const {
+    auto encoding = encode_full(input, add_special_tokens);
+    if (!encoding) return encoding;
 
     // Truncation
     if (truncation_) {
@@ -390,29 +396,28 @@ Result<Encoding> Tokenizer::encode_chat_json(
 
 Result<MultimodalEncoding> Tokenizer::encode_multimodal(
     std::string_view rendered, const MultimodalTokenSpec& spec, std::span<const size_t> counts) const {
-    auto base = encode(rendered, false);
+    const auto base = encode_full(rendered, false);
     if (!base) return std::unexpected(base.error());
-    if (counts.empty()) return MultimodalEncoding{base->get_ids(), {}};
-    if (spec.placeholder.empty()) return make_error("Multimodal placeholder must not be empty");
-    const auto marker = token_to_id(spec.placeholder);
-    if (!marker) return make_error("Tokenizer lacks multimodal placeholder: " + spec.placeholder);
+    if (spec.placeholder.empty() && !counts.empty()) return make_error("Multimodal placeholder must not be empty");
+    const auto marker = spec.placeholder.empty() ? std::nullopt : token_to_id(spec.placeholder);
+    if (!marker && !counts.empty()) return make_error("Tokenizer lacks multimodal placeholder: " + spec.placeholder);
     const auto tokens = [&](const std::string& text) -> Result<std::vector<TokenId>> {
         if (text.empty()) return std::vector<TokenId>{};
-        auto encoded = encode(text, false);
+        auto encoded = encode_full(text, false);
         if (!encoded) return std::unexpected(encoded.error());
         return encoded->get_ids();
     };
     auto prefix = tokens(spec.prefix), suffix = tokens(spec.suffix);
     if (!prefix) return std::unexpected(prefix.error());
     if (!suffix) return std::unexpected(suffix.error());
-    if (std::ranges::contains(*prefix, *marker) || std::ranges::contains(*suffix, *marker))
+    if (marker && (std::ranges::contains(*prefix, *marker) || std::ranges::contains(*suffix, *marker)))
         return make_error("Multimodal wrappers must not contain the placeholder token");
     if (std::ranges::any_of(counts, [](size_t count) { return !count; }))
         return make_error("Multimodal placeholder counts must be positive");
     const auto& ids = base->get_ids();
     std::vector<size_t> positions;
     for (size_t index = 0; index < ids.size(); ++index)
-        if (ids[index] == *marker) positions.push_back(index);
+        if (marker && ids[index] == *marker) positions.push_back(index);
     if (positions.size() != counts.size()) return make_error("Multimodal placeholder count mismatch");
 
     MultimodalEncoding result;
@@ -432,6 +437,18 @@ Result<MultimodalEncoding> Tokenizer::encode_multimodal(
         copied = position + 1;
     }
     result.ids.insert(result.ids.end(), ids.begin() + copied, ids.end());
+
+    if (!truncation_ || result.ids.size() <= truncation_->max_length) return result;
+    const auto dropped = result.ids.size() - truncation_->max_length;
+    const bool right = truncation_->direction == TruncationDirection::Right;
+    for (auto& span : result.spans) {
+        const bool cut = right ? span.position + span.length + suffix->size() > truncation_->max_length
+                               : span.position < dropped + prefix->size();
+        if (cut) return make_error("Multimodal encoding exceeds the truncation length and would lose an image");
+        if (!right) span.position -= dropped;
+    }
+    if (right) result.ids.resize(truncation_->max_length);
+    else result.ids.erase(result.ids.begin(), result.ids.begin() + static_cast<std::ptrdiff_t>(dropped));
     return result;
 }
 

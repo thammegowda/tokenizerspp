@@ -8,10 +8,13 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
+#include <compare>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #include <uni_algo/case.h>
 #include <uni_algo/ranges_conv.h>
@@ -997,6 +1000,39 @@ using KwargsVec = std::vector<std::pair<std::string, json>>;
 
 static bool json_equal(const json& lhs, const json& rhs);
 
+/// Orders numbers by exact value, as Python does; rounding integers to double would merge neighbors above 2^53.
+/// NaN sorts after everything so that this stays a valid ordering for std::stable_sort.
+static std::weak_ordering compare_numbers(const json& lhs, const json& rhs) {
+    const auto compare_integers = [](const json& left, const json& right) -> std::weak_ordering {
+        const auto less = [](const json& a, const json& b) {
+            const auto with_b = [&](auto value) {
+                return b.is_number_unsigned() ? std::cmp_less(value, b.get<uint64_t>())
+                                              : std::cmp_less(value, b.get<int64_t>());
+            };
+            return a.is_number_unsigned() ? with_b(a.get<uint64_t>()) : with_b(a.get<int64_t>());
+        };
+        if (less(left, right)) return std::weak_ordering::less;
+        return less(right, left) ? std::weak_ordering::greater : std::weak_ordering::equivalent;
+    };
+    if (!lhs.is_number_float() && !rhs.is_number_float()) return compare_integers(lhs, rhs);
+    if (!lhs.is_number_float()) return 0 <=> compare_numbers(rhs, lhs);
+
+    const auto value = lhs.get<double>();
+    if (rhs.is_number_float()) {
+        const auto other = rhs.get<double>();
+        if (std::isnan(value) || std::isnan(other)) return std::isnan(value) <=> std::isnan(other);
+        return value < other ? std::weak_ordering::less
+               : value > other ? std::weak_ordering::greater : std::weak_ordering::equivalent;
+    }
+    if (std::isnan(value) || value >= 0x1p64) return std::weak_ordering::greater;
+    if (value < -0x1p63) return std::weak_ordering::less;
+    const auto whole = std::trunc(value);
+    const auto order = compare_integers(whole < 0 ? json(static_cast<int64_t>(whole))
+                                                  : json(static_cast<uint64_t>(whole)), rhs);
+    if (order != 0 || value == whole) return order;
+    return value < whole ? std::weak_ordering::less : std::weak_ordering::greater;
+}
+
 // ──────────────────────────────────────────────────────
 // Builtin global functions
 // ──────────────────────────────────────────────────────
@@ -1360,7 +1396,7 @@ json unique(const json& value, const std::vector<json>& args, const KwargsVec& k
 }
 
 auto sequence_less(const json& left, const json& right) -> bool {
-    if (left.is_number() && right.is_number()) return left.get<double>() < right.get<double>();
+    if (left.is_number() && right.is_number()) return compare_numbers(left, right) < 0;
     if (left.is_string() && right.is_string()) return left.get<std::string>() < right.get<std::string>();
     if (left.is_boolean() && right.is_boolean()) return !left.get<bool>() && right.get<bool>();
     if (left.is_null() && right.is_null()) return false;
@@ -1654,6 +1690,10 @@ static bool json_equal(const json& lhs, const json& rhs) {
             if (!json_equal(lhs[i], rhs[i])) return false;
         return true;
     }
+    if (lhs.is_number() && rhs.is_number()) {
+        const auto is_nan = [](const json& value) { return value.is_number_float() && std::isnan(value.get<double>()); };
+        return !is_nan(lhs) && !is_nan(rhs) && compare_numbers(lhs, rhs) == 0;
+    }
     return lhs == rhs;
 }
 
@@ -1729,26 +1769,79 @@ struct Evaluator {
         return UNDEFINED;
     }
 
-    json* mutable_value(const ExprNode& node) {
-        if (auto* ident = std::get_if<IdentExpr>(&node)) {
-            for (auto it = scope_stack.rbegin(); it != scope_stack.rend(); ++it)
-                if ((*it)->contains(ident->name)) return &(**it)[ident->name];
-        } else if (auto* attr = std::get_if<GetAttrExpr>(&node)) {
-            auto* obj = mutable_value(*attr->object);
-            if (obj && obj->is_object() && obj->contains(attr->attr)) return &(*obj)[attr->attr];
-        } else if (auto* item = std::get_if<GetItemExpr>(&node)) {
-            auto key = eval(*item->key);
-            auto* obj = mutable_value(*item->object);
-            if (obj && obj->is_object() && key.is_string() && obj->contains(key.get<std::string>()))
-                return &(*obj)[key.get<std::string>()];
-            if (obj && obj->is_array() && key.is_number_integer()) {
-                auto index = key.get<int64_t>();
-                if (index < 0) index += static_cast<int64_t>(obj->size());
-                if (index >= 0 && index < static_cast<int64_t>(obj->size()))
-                    return &(*obj)[static_cast<size_t>(index)];
-            }
+    json* variable(const std::string& name) {
+        for (auto it = scope_stack.rbegin(); it != scope_stack.rend(); ++it)
+            if ((*it)->contains(name)) return &(**it)[name];
+        return nullptr;
+    }
+
+    static json* element(json& container, const json& key) {
+        if (container.is_object() && key.is_string()) {
+            const auto found = container.find(key.get<std::string>());
+            return found == container.end() ? nullptr : &*found;
+        }
+        if (container.is_array() && key.is_number_integer()) {
+            auto index = key.get<int64_t>();
+            if (index < 0) index += static_cast<int64_t>(container.size());
+            if (index >= 0 && index < static_cast<int64_t>(container.size()))
+                return &container[static_cast<size_t>(index)];
         }
         return nullptr;
+    }
+
+    json* mutable_value(const ExprNode& node) {
+        if (auto* ident = std::get_if<IdentExpr>(&node)) return variable(ident->name);
+        if (auto* attr = std::get_if<GetAttrExpr>(&node)) {
+            auto* obj = mutable_value(*attr->object);
+            return obj && obj->is_object() ? element(*obj, attr->attr) : nullptr;
+        }
+        if (auto* item = std::get_if<GetItemExpr>(&node)) {
+            const auto key = eval(*item->key);
+            auto* obj = mutable_value(*item->object);
+            return obj ? element(*obj, key) : nullptr;
+        }
+        return nullptr;
+    }
+
+    /// A value and the variable storage that holds it, or null for a temporary.
+    struct Located {
+        json value;
+        json* storage = nullptr;
+    };
+
+    /// Evaluates `node` once, side effects included.
+    Located locate(const ExprNode& node) {
+        const auto* attr = std::get_if<GetAttrExpr>(&node);
+        const auto* item = std::get_if<GetItemExpr>(&node);
+        if (attr || item) {
+            // The key comes first: evaluating it can grow a list and move its elements.
+            const auto key = attr ? json(attr->attr) : eval(*item->key);
+            auto object = locate(attr ? *attr->object : *item->object);
+            auto* found = element(object.storage ? *object.storage : object.value, key);
+            if (!found) return {UNDEFINED};
+            return {*found, object.storage ? found : nullptr};
+        }
+        if (auto* ident = std::get_if<IdentExpr>(&node))
+            if (auto* storage = variable(ident->name)) return {*storage, storage};
+        return {eval(node)};
+    }
+
+    /// Object identity. Values are copied on assignment, so identity is only known for true, false and none, for one
+    /// variable compared with itself, and for values that differ. Anything else is an error rather than a guess.
+    bool same_object(const ExprNode& left_node, const ExprNode& right_node) {
+        const auto left = locate(left_node);
+        const auto right = locate(right_node);
+        const auto& a = left.value;
+        const auto& b = right.value;
+        if (is_undefined(a) || is_undefined(b)) return false;
+        const bool same_type = a.type() == b.type() || (a.is_number_integer() && b.is_number_integer());
+        if (!same_type || !json_equal(a, b)) return left.storage && left.storage == right.storage;
+        if (a.is_boolean() || a.is_null() || (left.storage && left.storage == right.storage)) return true;
+        const auto is_new = [](const ExprNode& node) {
+            return std::holds_alternative<ListExpr>(node) || std::holds_alternative<DictExpr>(node);
+        };
+        if (is_new(left_node) || is_new(right_node)) return false;
+        throw std::runtime_error("sameas cannot tell whether equal values are the same object; use == instead");
     }
 
     void set_var(const std::string& name, const json& value) {
@@ -2015,27 +2108,14 @@ struct Evaluator {
     // ---- Tests (is / is not) — dispatched from BUILTIN_TESTS map ----
 
     json eval_test(const TestExpr& e) {
-        auto val = eval(*e.value);
         if (e.test == TestOp::SameAs || e.test == TestOp::Eq || e.test == TestOp::Ne) {
             if (!e.argument) throw std::runtime_error("Jinja comparison test requires an argument");
+            if (e.test == TestOp::SameAs) return json(same_object(*e.value, *e.argument) != e.negated);
+            const auto value = eval(*e.value);
             const auto other = eval(*e.argument);
-            bool same = false;
-            if (e.test == TestOp::SameAs) {
-                if (val.is_boolean() || val.is_null() || is_undefined(val) || other.is_boolean() ||
-                    other.is_null() || is_undefined(other)) {
-                    same = val.type() == other.type() && val == other;
-                } else {
-                    const auto* left = mutable_value(*e.value);
-                    const auto* right = mutable_value(*e.argument);
-                    same = (left && left == right) || (val.is_primitive() && other.is_primitive() &&
-                                                        val.type() == other.type() && val == other);
-                }
-            } else {
-                same = json_equal(val, other);
-                if (e.test == TestOp::Ne) same = !same;
-            }
-            return json(e.negated ? !same : same);
+            return json((json_equal(value, other) == (e.test == TestOp::Eq)) != e.negated);
         }
+        auto val = eval(*e.value);
         auto it = BUILTIN_TESTS.find(e.test);
         bool result = (it != BUILTIN_TESTS.end()) ? it->second(val) : false;
         return json(e.negated ? !result : result);
